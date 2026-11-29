@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { hostname } from "node:os";
-import { historyFiles, projectRoots } from "./paths.js";
+import { configProfiles, historyFiles, projectRoots } from "./paths.js";
 import { findJsonl, merge, parseHistory, parsePath } from "./parse.js";
-import { scanTranscripts } from "./transcripts.js";
+import { mergeScans, scanTranscripts, type TranscriptScan } from "./transcripts.js";
 import { computeMetrics } from "./metrics.js";
-import { encode } from "./codec.js";
+import { encodeMany } from "./codec.js";
 import { METRIC_LABELS, renderGrid, renderLegend, renderQuotes, renderStats } from "./render.js";
 import { curateQuotes } from "./curate.js";
-import type { MetricKey, PromptEvent } from "./types.js";
+import type { MetricKey, Metrics, PromptEvent } from "./types.js";
 
 const WEB_URL = process.env.PROMPTSTREAK_URL ?? "https://promptstreak.pages.dev";
 
@@ -24,6 +24,9 @@ promptstreak — your Claude Code prompting habits as a contribution graph
   npx promptstreak --local               skip transcripts, use history.jsonl only
   npx promptstreak --no-quotes           don't include quotable lines in the link
   npx promptstreak --curate              ask Claude Code to pick the funniest quotes
+
+Several Claude Code profiles (~/.claude, ~/.claude-work, …) each get their own
+chip on the page, e.g. "my-laptop" and "my-laptop (work)".
 
 Metrics: ${Object.keys(METRIC_LABELS).join(", ")}
 
@@ -73,37 +76,63 @@ async function main(): Promise<void> {
     return;
   }
 
-  const sources: PromptEvent[][] = [];
-  const history = historyFiles();
+  // One part per Claude Code profile (~/.claude, ~/.claude-work, …): each
+  // becomes its own snapshot on the page, while the terminal shows them all.
+  interface Part {
+    profile: string | null;
+    history: PromptEvent[][];
+    scan: TranscriptScan | null;
+    extra: PromptEvent[][];
+  }
+  const profiles = configProfiles();
+  const history = historyFiles(profiles.flatMap((p) => p.dirs));
   status("Reading your prompt history…");
-  for (const f of history) sources.push(parseHistory(f));
+  const parts: Part[] = profiles.map((p) => ({
+    profile: p.profile,
+    history: historyFiles(p.dirs).map(parseHistory),
+    scan: null,
+    extra: [],
+  }));
 
   // Transcripts carry the two things history cannot: real token usage, and
   // agent activity that proves a long gap was work rather than you sleeping.
-  let scan: ReturnType<typeof scanTranscripts> | null = null;
   if (!flag("--local")) {
-    const files = projectRoots().flatMap(findJsonl);
-    if (files.length) {
-      scan = scanTranscripts(files, (done, total) => {
-        if (done % 25 === 0 || done === total) status(`Scanning transcripts… ${done}/${total}`);
+    const files = profiles.map((p) => projectRoots(p.dirs).flatMap(findJsonl));
+    const total = files.reduce((a, f) => a + f.length, 0);
+    let offset = 0;
+    files.forEach((list, i) => {
+      if (!list.length) return;
+      parts[i].scan = scanTranscripts(list, (done) => {
+        const at = offset + done;
+        if (at % 25 === 0 || at === total) status(`Scanning transcripts… ${at}/${total}`);
       });
-      sources.push(scan.events);
-    }
+      offset += list.length;
+    });
   }
-  for (const p of extra) {
-    const events = parsePath(p);
-    if (!events.length) console.error(`Nothing readable in ${p}`);
-    sources.push(events);
+  // Extra sources (another machine, a backup) join the default profile.
+  if (extra.length) {
+    let target = parts.find((p) => p.profile === null) ?? parts[0];
+    if (!target) parts.push((target = { profile: null, history: [], scan: null, extra: [] }));
+    for (const p of extra) {
+      const events = parsePath(p);
+      if (!events.length) console.error(`Nothing readable in ${p}`);
+      target.extra.push(events);
+    }
   }
 
   status("Counting…");
-  const events = merge(...sources);
+  const sourcesOf = (p: Part) => [...p.history, ...(p.scan ? [p.scan.events] : []), ...p.extra];
+  const events = merge(
+    ...parts.flatMap((p) => p.history),
+    ...parts.flatMap((p) => (p.scan ? [p.scan.events] : [])),
+    ...parts.flatMap((p) => p.extra),
+  );
   statusDone();
   if (!events.length) {
     console.error(
       history.length
         ? "Found your Claude Code config, but no prompts in it yet."
-        : "No Claude Code history found. Looked in $CLAUDE_CONFIG_DIR and ~/.claude.",
+        : "No Claude Code history found. Looked in $CLAUDE_CONFIG_DIR, ~/.claude and ~/.claude-*.",
     );
     process.exitCode = 1;
     return;
@@ -111,19 +140,44 @@ async function main(): Promise<void> {
 
   // "Nikitas-MacBook-Pro", not "Nikitas-MacBook-Pro.local".
   const machine = hostname().replace(/\.local$/, "");
-  const metrics = computeMetrics(events, {
-    machines: [machine],
-    noQuotes: flag("--no-quotes"),
-    ...(scan ? { tokens: scan.tokens } : {}),
-    ...(scan?.coverage ? { agent: { runs: scan.runs, coverage: scan.coverage } } : {}),
-  });
+  const metricsOf = (evts: PromptEvent[], label: string, scan: TranscriptScan | null): Metrics =>
+    computeMetrics(evts, {
+      machines: [label],
+      noQuotes: flag("--no-quotes"),
+      ...(scan ? { tokens: scan.tokens } : {}),
+      ...(scan?.coverage ? { agent: { runs: scan.runs, coverage: scan.coverage } } : {}),
+    });
+
+  // The combined view, exactly as a single profile would be counted.
+  const metrics = metricsOf(events, machine, mergeScans(parts.flatMap((p) => (p.scan ? [p.scan] : []))));
+
+  // Profiles with no prompts get no chip.
+  const counted = parts
+    .map((p) => ({ part: p, events: merge(...sourcesOf(p)) }))
+    .filter((x) => x.events.length);
+  // A lone profile is the whole machine: same link as before profiles existed.
+  const shares: Array<{ metrics: Metrics; label: string; events: PromptEvent[] }> =
+    counted.length > 1
+      ? counted.map(({ part, events: evts }) => {
+          const label = part.profile === null ? machine : `${machine} (${part.profile})`;
+          return { metrics: metricsOf(evts, label, part.scan), label, events: evts };
+        })
+      : [{ metrics, label: machine, events }];
 
   if (flag("--curate") && metrics.quotes?.length) {
     status("Asking Claude Code to pick the best lines…");
-    const curated = await curateQuotes(events, metrics.quotes);
+    let failed = false;
+    const curate = async (m: Metrics, evts: PromptEvent[]) => {
+      if (!m.quotes?.length) return;
+      const curated = await curateQuotes(evts, m.quotes);
+      if (curated) m.quotes = curated;
+      else failed = true;
+    };
+    await curate(metrics, events);
+    // Each profile's link carries its own best lines.
+    if (!failed && !flag("--json") && shares[0].metrics !== metrics) for (const sh of shares) await curate(sh.metrics, sh.events);
     statusDone();
-    if (curated) metrics.quotes = curated;
-    else console.error("Could not curate (is `claude` on your PATH?). Keeping the ranked picks.");
+    if (failed) console.error("Could not curate (is `claude` on your PATH?). Keeping the ranked picks.");
   }
 
   if (flag("--json")) {
@@ -145,7 +199,8 @@ async function main(): Promise<void> {
   const q = renderQuotes(metrics);
   if (q) console.log(`${q}\n`);
 
-  const url = `${WEB_URL}/#${await encode(metrics, machine)}`;
+  // One part encodes exactly like encode(): a single-profile link is unchanged.
+  const url = `${WEB_URL}/#${await encodeMany(shares.map(({ metrics: m, label }) => ({ metrics: m, label })))}`;
   if (flag("--print-url")) {
     console.log(url);
     return;

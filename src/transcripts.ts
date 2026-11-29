@@ -33,6 +33,8 @@ export interface TranscriptScan {
   runs: Run[];
   /** First and last day any transcript covers — agent metrics are blank outside it. */
   coverage: { from: string; to: string } | null;
+  /** The unrounded API-price estimate, so scans can be merged without rounding drift. */
+  usdExact: number;
 }
 
 const SYNTHETIC_PREFIX =
@@ -147,5 +149,46 @@ export function scanTranscripts(files: string[], onProgress?: (done: number, tot
 
   const day = (t: number) => new Date(t).toLocaleDateString("en-CA");
   const coverage = Number.isFinite(firstTs) ? { from: day(firstTs), to: day(lastTs) } : null;
-  return { events, tokens, runs, coverage };
+  return { events, tokens, runs, coverage, usdExact: usd };
+}
+
+/**
+ * Several scans (one per Claude Code profile) as if they were one pass over
+ * all their files. The only difference: a message repeated across two
+ * profiles' transcripts is counted in each.
+ */
+export function mergeScans(scans: TranscriptScan[]): TranscriptScan | null {
+  if (!scans.length) return null;
+  if (scans.length === 1) return scans[0];
+  const days = (pick: (t: TokenStats) => string) => scans.map((s) => pick(s.tokens)).filter(Boolean).sort();
+  const sum = (pick: (t: TokenStats) => number) => scans.reduce((a, s) => a + pick(s.tokens), 0);
+  const tokens: TokenStats = {
+    input: sum((t) => t.input),
+    output: sum((t) => t.output),
+    cacheRead: sum((t) => t.cacheRead),
+    cacheWrite: sum((t) => t.cacheWrite),
+    total: sum((t) => t.total),
+    fromDay: days((t) => t.fromDay)[0] ?? "",
+    toDay: days((t) => t.toDay).at(-1) ?? "",
+    toolCalls: sum((t) => t.toolCalls),
+    subagents: sum((t) => t.subagents),
+  };
+  const usd = scans.reduce((a, s) => a + s.usdExact, 0);
+  if (usd > 0) {
+    tokens.usd = Math.round(usd);
+    tokens.usdAsOf = PRICE_AS_OF;
+    const unpriced = [...new Set(scans.flatMap((s) => s.tokens.unpriced ?? []))];
+    if (unpriced.length) tokens.unpriced = unpriced;
+  }
+  const covs = scans.flatMap((s) => (s.coverage ? [s.coverage] : []));
+  const coverage = covs.length
+    ? { from: covs.map((c) => c.from).sort()[0], to: covs.map((c) => c.to).sort().at(-1)! }
+    : null;
+  return {
+    events: scans.flatMap((s) => s.events),
+    tokens,
+    runs: scans.flatMap((s) => s.runs),
+    coverage,
+    usdExact: usd,
+  };
 }

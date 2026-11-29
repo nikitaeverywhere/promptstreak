@@ -1,4 +1,4 @@
-import { decode, encode } from "./codec.js";
+import { decodeMany, encode } from "./codec.js";
 import { merge, parseUnknownText } from "./parse-core.js";
 import { computeMetrics } from "./metrics.js";
 import { METRICS, byKey, type MetricDef } from "./web-metrics.js";
@@ -404,7 +404,10 @@ function factRows(s: Stats | null): Fact[] {
     [s.longestUnattendedH ? `${s.longestUnattendedH} h` : "—", "longest unattended run"],
     [sv, sl, main === "prompts" ? undefined : mainClass()],
   ];
-  if (s.machines.length > 1) rows.push([String(s.machines.length), "machines"]);
+  // Snapshots are per Claude Code profile ("host (work)"); machines are hosts.
+  const hosts = new Set(s.machines.map((m) => splitLabel(m)[0])).size;
+  if (hosts > 1) rows.push([String(hosts), "machines"]);
+  else if (s.machines.length > 1) rows.push([String(s.machines.length), "profiles"]);
   return rows;
 }
 
@@ -812,13 +815,26 @@ function drawQuoteCard(): HTMLCanvasElement {
 
 /* ---------- machines ---------- */
 
+/** "Nikitas-MacBook-Pro (work)" → ["Nikitas-MacBook-Pro", " (work)"]: a second Claude Code profile. */
+function splitLabel(label: string): [string, string] {
+  const m = / \([^()]*\)$/.exec(label);
+  return m ? [label.slice(0, m.index), m[0]] : [label, ""];
+}
+
+/** The chip's name: the host as is, the profile dimmer. */
+function chipName(label: string): HTMLElement[] {
+  const [host, profile] = splitLabel(label);
+  const name = el("span", undefined, host);
+  return profile ? [name, el("span", "meta", profile.trim())] : [name];
+}
+
 function renderMachines(): void {
   if (viewingShared()) {
     const chips = shared!.stats.machines.map((m) => {
       const chip = el("span", "chip");
       chip.toggleAttribute("data-on", true);
       chip.dataset.tip = "Part of the shared view you opened";
-      chip.append(el("i"), el("span", undefined, m));
+      chip.append(el("i"), ...chipName(m));
       return chip;
     });
     const add = el("button", "chip add", "+ Add your own machine");
@@ -829,11 +845,12 @@ function renderMachines(): void {
   const items: HTMLElement[] = snaps.map((s) => {
     const chip = el("button", "chip") as HTMLButtonElement;
     chip.toggleAttribute("data-on", s.on);
-    chip.dataset.tip = s.on ? "Click to leave this machine out" : "Click to include this machine";
-    chip.append(el("i"), el("span", undefined, s.machine),
+    const what = splitLabel(s.machine)[1] ? "profile" : "machine";
+    chip.dataset.tip = s.on ? `Click to leave this ${what} out` : `Click to include this ${what}`;
+    chip.append(el("i"), ...chipName(s.machine),
       el("span", "meta", `${new Date(s.savedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })} · ${n(s.stats.totalPrompts)}`));
     const rm = el("span", "rm", "×");
-    rm.dataset.tip = "Forget this machine";
+    rm.dataset.tip = `Forget this ${what}`;
     rm.setAttribute("role", "button");
     rm.onclick = (e) => {
       e.stopPropagation();
@@ -1067,15 +1084,16 @@ async function importHash(): Promise<void> {
   const hash = location.hash.slice(1);
   if (!hash) return;
   try {
-    const payload = await decode(hash);
-    // The page rewrites the URL with the merged view after a merge. Re-reading
-    // that as a machine would overwrite a real machine with the merged data.
-    if (payload.stats.machines.length > 1) shared = expand(payload);
-    else {
-      shared = null;
+    // The CLI sends one part per Claude Code profile; each is its own snapshot.
+    const payloads = await decodeMany(hash);
+    shared = null;
+    for (const payload of payloads) {
+      // The page rewrites the URL with the merged view after a merge. Re-reading
+      // that as a machine would overwrite a real machine with the merged data.
+      if (payload.stats.machines.length > 1) shared = expand(payload);
       // A link this page wrote carries edited quotes. If the machine is already
       // here, its snapshot has the originals — keep those so undo still works.
-      if (!(payload.e && holds(payload))) snaps = upsert(payload);
+      else if (!(payload.e && holds(payload))) snaps = upsert(payload);
     }
   } catch (err) {
     console.error("Could not read that link:", err);

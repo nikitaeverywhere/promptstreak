@@ -96,3 +96,20 @@ export async function decode(payload: string): Promise<Payload> {
   if (parsed?.v !== 1) throw new Error(`Unsupported payload version: ${parsed?.v}`);
   return parsed as Payload;
 }
+
+/**
+ * Several snapshots in one link — one per Claude Code profile on a machine.
+ * Each part is a plain `encode()` result; `~` is outside base64url and is not
+ * a tag, so it splits them unambiguously. One part encodes exactly like
+ * `encode()`, so a single-profile link is unchanged.
+ */
+const PART_SEP = "~";
+
+export async function encodeMany(parts: Array<{ metrics: Metrics; label?: string }>): Promise<string> {
+  const encoded = await Promise.all(parts.map((p) => encode(p.metrics, p.label)));
+  return encoded.join(PART_SEP);
+}
+
+export async function decodeMany(fragment: string): Promise<Payload[]> {
+  return Promise.all(fragment.split(PART_SEP).filter(Boolean).map((p) => decode(p)));
+}

@@ -86,8 +86,11 @@ Two files, with very different reach:
 If you want a fuller picture next year, raise `cleanupPeriodDays` in your Claude Code settings
 now. Nothing can recover transcripts that have already been pruned.
 
-`$CLAUDE_CONFIG_DIR` and `$XDG_CONFIG_HOME` are both honoured, and every directory that exists is
-merged rather than the first one winning.
+`$CLAUDE_CONFIG_DIR` and `$XDG_CONFIG_HOME` are both honoured, second profiles in sibling
+`~/.claude-*` directories (e.g. `CLAUDE_CONFIG_DIR=~/.claude-work`) are picked up too, and every
+directory that exists is read rather than the first one winning. The terminal sums them all; on
+the page each profile is its own chip (`my-laptop`, `my-laptop (work)`) that you can toggle or
+remove separately.
 
 ## Privacy
 
